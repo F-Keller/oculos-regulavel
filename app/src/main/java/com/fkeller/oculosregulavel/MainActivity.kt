@@ -5,14 +5,11 @@ import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
-import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -52,7 +49,7 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         if (granted) {
             buildCameraUi()
-            startCamera()
+            startCameraWhenReady()
         } else {
             showPermissionUi()
         }
@@ -60,11 +57,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        hideSystemUi()
 
         if (hasCameraPermission()) {
             buildCameraUi()
-            startCamera()
+            startCameraWhenReady()
         } else {
             showPermissionUi()
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
@@ -216,8 +212,12 @@ class MainActivity : ComponentActivity() {
         })
         panel.addView(button("Tentar novamente") {
             buildCameraUi()
-            startCamera()
+            startCameraWhenReady()
         }, LinearLayout.LayoutParams(matchParent(), dp(54)).withTopMargin(dp(20)))
+    }
+
+    private fun startCameraWhenReady() {
+        previewView.post { startCamera() }
     }
 
     private fun startCamera() {
@@ -352,18 +352,6 @@ class MainActivity : ComponentActivity() {
 
     private fun hasCameraPermission(): Boolean {
         return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun hideSystemUi() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.let { controller ->
-                controller.hide(WindowInsets.Type.statusBars())
-                controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN
-        }
     }
 
     private fun label(text: String): TextView {
