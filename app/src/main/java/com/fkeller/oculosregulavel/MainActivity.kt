@@ -1,11 +1,10 @@
 package com.fkeller.oculosregulavel
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -22,24 +21,17 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.camera.camera2.interop.Camera2CameraControl
-import androidx.camera.camera2.interop.Camera2CameraInfo
-import androidx.camera.camera2.interop.CaptureRequestOptions
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : ComponentActivity() {
     private lateinit var root: FrameLayout
     private lateinit var previewView: PreviewView
@@ -47,43 +39,18 @@ class MainActivity : ComponentActivity() {
     private lateinit var statusText: TextView
     private lateinit var zoomSlider: SeekBar
     private lateinit var exposureSlider: SeekBar
-    private lateinit var manualFocusRow: LinearLayout
-    private lateinit var manualFocusSlider: SeekBar
     private lateinit var freezeButton: Button
-    private lateinit var presetButton: Button
 
-    private lateinit var cameraExecutor: ExecutorService
     private var camera: Camera? = null
     private var frozenBitmap: Bitmap? = null
-    private var maxLensFocusDistance: Float = 0f
-    private var manualFocusEnabled = false
     private var isFrozen = false
     private var suppressZoomCallback = false
     private var suppressExposureCallback = false
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        cameraExecutor = Executors.newSingleThreadExecutor()
-        hideSystemUi()
-        buildCameraUi()
-
-        if (hasCameraPermission()) {
-            startCamera()
-        } else {
-            showPermissionUi()
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION_REQUEST)
-        }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        frozenBitmap?.recycle()
-        cameraExecutor.shutdown()
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == CAMERA_PERMISSION_REQUEST && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
             buildCameraUi()
             startCamera()
         } else {
@@ -91,6 +58,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        hideSystemUi()
+
+        if (hasCameraPermission()) {
+            buildCameraUi()
+            startCamera()
+        } else {
+            showPermissionUi()
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        frozenBitmap?.recycle()
+        camera = null
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
     private fun buildCameraUi() {
         root = FrameLayout(this).also {
             it.setBackgroundColor(Color.BLACK)
@@ -100,8 +87,9 @@ class MainActivity : ComponentActivity() {
         previewView = PreviewView(this).also {
             it.scaleType = PreviewView.ScaleType.FILL_CENTER
             root.addView(it, FrameLayout.LayoutParams(matchParent(), matchParent()))
-            it.setOnTouchListener { _, event ->
+            it.setOnTouchListener { view, event ->
                 if (event.action == MotionEvent.ACTION_UP && !isFrozen) {
+                    view.performClick()
                     focusAt(event.x, event.y)
                 }
                 true
@@ -126,14 +114,13 @@ class MainActivity : ComponentActivity() {
         )
 
         statusText = TextView(this).apply {
-            text = "Camera pronta"
+            text = "Abrindo camera..."
             setTextColor(Color.WHITE)
             textSize = 15f
         }
         controls.addView(statusText, LinearLayout.LayoutParams(matchParent(), wrapContent()))
 
-        val zoomLabel = label("Zoom")
-        controls.addView(zoomLabel)
+        controls.addView(label("Zoom"))
         val zoomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -159,9 +146,7 @@ class MainActivity : ComponentActivity() {
         }
         controls.addView(actionRow, LinearLayout.LayoutParams(matchParent(), wrapContent()).withTopMargin(dp(8)))
 
-        presetButton = button("Longe") { applyDistancePreset() }
-        actionRow.addView(presetButton, LinearLayout.LayoutParams(0, dp(48), 1f))
-
+        actionRow.addView(button("Longe") { applyDistancePreset() }, LinearLayout.LayoutParams(0, dp(48), 1f))
         actionRow.addView(button("Foco") { focusCenter() }, LinearLayout.LayoutParams(0, dp(48), 1f).withStartMargin(dp(8)))
 
         freezeButton = button("Congelar") { toggleFreeze() }
@@ -177,29 +162,6 @@ class MainActivity : ComponentActivity() {
             })
         }
         controls.addView(exposureSlider, LinearLayout.LayoutParams(matchParent(), wrapContent()))
-
-        manualFocusRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        controls.addView(manualFocusRow, LinearLayout.LayoutParams(matchParent(), wrapContent()).withTopMargin(dp(4)))
-
-        val manualHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        manualFocusRow.addView(manualHeader, LinearLayout.LayoutParams(matchParent(), wrapContent()))
-        manualHeader.addView(label("Foco manual"), LinearLayout.LayoutParams(0, wrapContent(), 1f))
-        manualHeader.addView(button("Auto") { disableManualFocus() }, LinearLayout.LayoutParams(dp(86), dp(40)))
-
-        manualFocusSlider = SeekBar(this).apply {
-            max = 100
-            progress = 0
-            setOnSeekBarChangeListener(simpleSeekListener { progress ->
-                applyManualFocus(progress / 100f)
-            })
-        }
-        manualFocusRow.addView(manualFocusSlider, LinearLayout.LayoutParams(matchParent(), wrapContent()))
     }
 
     private fun showPermissionUi() {
@@ -222,28 +184,76 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
         })
         panel.addView(button("Permitir camera") {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION_REQUEST)
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }, LinearLayout.LayoutParams(matchParent(), dp(54)).withTopMargin(dp(20)))
+    }
+
+    private fun showCameraError(error: Throwable) {
+        root = FrameLayout(this).also {
+            it.setBackgroundColor(Color.rgb(5, 7, 10))
+            setContentView(it)
+        }
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        root.addView(panel, FrameLayout.LayoutParams(matchParent(), matchParent()))
+
+        panel.addView(TextView(this).apply {
+            text = "Nao foi possivel abrir a camera."
+            setTextColor(Color.WHITE)
+            textSize = 21f
+            gravity = Gravity.CENTER
+        })
+        panel.addView(TextView(this).apply {
+            text = error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
+            setTextColor(Color.rgb(205, 231, 255))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, 0)
+        })
+        panel.addView(button("Tentar novamente") {
+            buildCameraUi()
+            startCamera()
         }, LinearLayout.LayoutParams(matchParent(), dp(54)).withTopMargin(dp(20)))
     }
 
     private fun startCamera() {
-        val providerFuture = ProcessCameraProvider.getInstance(this)
-        providerFuture.addListener({
-            val cameraProvider = providerFuture.get()
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
+        try {
+            val providerFuture = ProcessCameraProvider.getInstance(this)
+            providerFuture.addListener({
+                try {
+                    val cameraProvider = providerFuture.get()
+                    val cameraSelector = selectCamera(cameraProvider)
+                    val preview = Preview.Builder().build().also {
+                        it.setSurfaceProvider(previewView.surfaceProvider)
+                    }
 
-            try {
-                cameraProvider.unbindAll()
-                camera = cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
-                configureCameraControls()
-                statusText.text = "Ajuste zoom, foco e exposicao conforme a necessidade"
-            } catch (error: Exception) {
-                statusText.text = "Nao foi possivel abrir a camera"
-                Toast.makeText(this, "Falha ao abrir a camera: ${error.message}", Toast.LENGTH_LONG).show()
+                    cameraProvider.unbindAll()
+                    camera = cameraProvider.bindToLifecycle(this, cameraSelector, preview)
+                    configureCameraControls()
+                    statusText.text = "Ajuste zoom, foco e exposicao conforme a necessidade"
+                } catch (error: Throwable) {
+                    showCameraError(error)
+                }
+            }, ContextCompat.getMainExecutor(this))
+        } catch (error: Throwable) {
+            showCameraError(error)
+        }
+    }
+
+    private fun selectCamera(cameraProvider: ProcessCameraProvider): CameraSelector {
+        return try {
+            if (cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            } else {
+                CameraSelector.DEFAULT_FRONT_CAMERA
             }
-        }, ContextCompat.getMainExecutor(this))
+        } catch (_: Throwable) {
+            CameraSelector.DEFAULT_BACK_CAMERA
+        }
     }
 
     private fun configureCameraControls() {
@@ -264,11 +274,6 @@ class MainActivity : ComponentActivity() {
         } else {
             exposureSlider.isEnabled = false
         }
-
-        maxLensFocusDistance = Camera2CameraInfo.from(activeCamera.cameraInfo)
-            .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
-            ?: 0f
-        manualFocusRow.visibility = if (maxLensFocusDistance > 0f) View.VISIBLE else View.GONE
     }
 
     private fun setZoom(linearZoom: Float) {
@@ -289,7 +294,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyDistancePreset() {
-        disableManualFocus()
         setZoom(0.45f)
         val activeCamera = camera ?: return
         val exposureState = activeCamera.cameraInfo.exposureState
@@ -310,7 +314,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun focusAt(x: Float, y: Float) {
-        disableManualFocus()
         val activeCamera = camera ?: return
         val point = previewView.meteringPointFactory.createPoint(x, y)
         val action = FocusMeteringAction.Builder(
@@ -319,27 +322,6 @@ class MainActivity : ComponentActivity() {
         ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
         activeCamera.cameraControl.startFocusAndMetering(action)
         statusText.text = "Foco ajustado"
-    }
-
-    private fun applyManualFocus(normalized: Float) {
-        val activeCamera = camera ?: return
-        if (maxLensFocusDistance <= 0f) return
-        manualFocusEnabled = true
-        val focusDistance = (maxLensFocusDistance * normalized).coerceIn(0f, maxLensFocusDistance)
-        val options = CaptureRequestOptions.Builder()
-            .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
-            .build()
-        Camera2CameraControl.from(activeCamera.cameraControl).setCaptureRequestOptions(options)
-        statusText.text = "Foco manual: ${(normalized * 100).roundToInt()}%"
-    }
-
-    private fun disableManualFocus() {
-        val activeCamera = camera ?: return
-        if (!manualFocusEnabled) return
-        manualFocusEnabled = false
-        Camera2CameraControl.from(activeCamera.cameraControl).clearCaptureRequestOptions()
-        manualFocusSlider.progress = 0
     }
 
     private fun toggleFreeze() {
@@ -435,7 +417,6 @@ class MainActivity : ComponentActivity() {
     private fun wrapContent(): Int = ViewGroup.LayoutParams.WRAP_CONTENT
 
     companion object {
-        private const val CAMERA_PERMISSION_REQUEST = 10
         private const val ZOOM_STEP = 0.05f
     }
 }
